@@ -1,0 +1,72 @@
+name: Publish OpenGrep coverage
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Optional existing exports belong in $RUNNER_TEMP/opengrep/<full SHA>.json.
+      # A missing export is an unscanned receipt, never a clean result.
+      - name: Package commit-specific exports and missing-report receipts
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+          head = os.environ["GITHUB_SHA"]
+          ids = []
+          if os.environ["GITHUB_EVENT_NAME"] == "push":
+              if event["after"] != head:
+                  raise ValueError("Push head mismatch")
+              ids = [commit["id"] for commit in event["commits"]]
+              if len(ids) < event.get("size", 0):
+                  raise ValueError("Push payload omitted commits")
+          ids = list(dict.fromkeys([*ids, head]))
+          if len(ids) > 2048:
+              raise ValueError("Push exceeds the GitHub event limit")
+          commits = {}
+          remaining = 8_000_000
+          for sha in ids:
+              if not re.fullmatch("[0-9a-f]{40}", sha):
+                  raise ValueError("Invalid commit ID")
+              path = tmp / "opengrep" / (sha + ".json")
+              commits[sha] = None
+              if path.exists():
+                  if path.is_symlink() or not path.is_file() or path.stat().st_size > remaining:
+                      raise ValueError("Invalid or oversized export")
+                  data = path.read_bytes()
+                  remaining -= len(data)
+                  report = json.loads(data)
+                  if not isinstance(report, dict) or not isinstance(report.get("results"), list):
+                      raise ValueError("Invalid export")
+                  commits[sha] = report
+          body = {"ariadne_push": 1, "head": head, "commits": commits}
+          data = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+          if len(data) > 8_000_000:
+              raise ValueError("Push exceeds Ariadne's 8 MB limit")
+          dest = tmp / "publish"
+          dest.mkdir()
+          (dest / "opengrep.json").write_bytes(data)
+          missing = sum(report is None for report in commits.values())
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"{len(ids) - missing} OpenGrep exports · {missing} unscanned commits", file=summary)
+              if missing:
+                  print("\nNo export was provided for the unscanned commits.", file=summary)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opengrep
+          path: ${{ runner.temp }}/publish/opengrep.json
+          if-no-files-found: error
+          retention-days: 14
